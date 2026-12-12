@@ -44,29 +44,35 @@ from openai import OpenAI
 torch.set_num_threads(1)
 
 # ================== SAZLAWLAR ==================
-BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-API_KEY = os.getenv("API_KEY", "")
-BASE_URL = os.getenv("BASE_URL", "https://api.router.ai/v1")
-MODEL_URL = os.getenv("MODEL_URL", "")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+API_KEY = os.getenv("API_KEY", "").strip()
+RAW_BASE_URL = os.getenv("BASE_URL", "https://api.router.ai/v1").strip().rstrip("/")
+if RAW_BASE_URL and not RAW_BASE_URL.endswith("/v1"):
+    RAW_BASE_URL += "/v1"
+BASE_URL = RAW_BASE_URL
+MODEL_URL = os.getenv("MODEL_URL", "").strip()
 
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN kiritilmegen! Render Environment ishine BOT_TOKEN qosıń.")
 
-# Datasetta joq barlıq súwretler ushın Gemini Flash modelleri
-GEMINI_VISION_MODELS = [
+FALLBACK_MODELS = [
     "google/gemini-2.5-flash",
-    "gemini-2.5-flash",
-    "google/gemini-2.0-flash",
-    "gemini-2.0-flash",
+    "google/gemini-2.5-flash-lite",
+    "google/gemini-2.0-flash-001",
+    "google/gemini-3-flash-preview",
+    "openai/gpt-4o-mini",
+    "gpt-4o-mini",
+    "openai/gpt-4o",
 ]
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MODEL_PATH = os.path.join(BASE_DIR, "car_convnext_tiny.pth")
 CLASSES_PATH = os.path.join(BASE_DIR, "car_classes.json")
 
-# Jergilikli datasetta 92% ten joqarı isenim bolmasa, barlıq fotolardı Gemini Flash tabadı
+# Datasetta 92% ten joqarı isenim bolmasa, barlıq fotolardı Gemini Flash tabadı
 ONLINE_THRESHOLD = 92.0
 DEVICE = torch.device("cpu")
+WORKING_MODEL = None
 
 if not os.path.exists(MODEL_PATH):
     if not MODEL_URL:
@@ -76,7 +82,7 @@ if not os.path.exists(MODEL_PATH):
     print("Model faylı áwmetli júklendi!")
 
 bot = telebot.TeleBot(BOT_TOKEN)
-ai_client = OpenAI(api_key=API_KEY, base_url=BASE_URL, timeout=20.0) if API_KEY else None
+ai_client = OpenAI(api_key=API_KEY, base_url=BASE_URL, timeout=25.0) if API_KEY else None
 
 # ================== KLASSLARDI JÚKLEW ==================
 with open(CLASSES_PATH, "r", encoding="utf-8") as f:
@@ -116,6 +122,38 @@ cls_transform = transforms.Compose([
 ])
 
 
+def get_candidate_models():
+    """Serverdegi aktiv Gemini Flash modelleriniń anıq atamasın tabadı."""
+    gemini_flash = []
+    other_gemini = []
+    other_vision = []
+    skip_words = ("embedding", "tts", "whisper", "dall-e", "wan", "seedance", "veo", "kling", "flux", "audio", "realtime", "image-generation")
+
+    if ai_client is not None:
+        try:
+            for m in ai_client.models.list():
+                m_id = m.id
+                low = m_id.lower()
+                if any(s in low for s in skip_words):
+                    continue
+                if "gemini" in low and "flash" in low:
+                    gemini_flash.append(m_id)
+                elif "gemini" in low:
+                    other_gemini.append(m_id)
+                elif any(v in low for v in ("gpt-4o", "gpt-4.1", "qwen-vl", "claude-3", "claude-sonnet")):
+                    other_vision.append(m_id)
+        except Exception as e:
+            print(f"Models list qáteligi: {e}")
+
+    ordered = []
+    if WORKING_MODEL:
+        ordered.append(WORKING_MODEL)
+    for item in gemini_flash + other_gemini + FALLBACK_MODELS + other_vision:
+        if item not in ordered:
+            ordered.append(item)
+    return ordered
+
+
 def classify_local(pil_img):
     """Dataset ishindegi avtomobillerdi TTA arqalı tekseredi."""
     with torch.inference_mode():
@@ -129,6 +167,7 @@ def classify_local(pil_img):
 
 def identify_with_gemini_flash(pil_img):
     """Datasetta joq barlıq fotolardı Gemini Flash arqalı anıqlaydı."""
+    global WORKING_MODEL
     if ai_client is None:
         return None, "Render Environment ishinde API_KEY kiritilmegen!"
 
@@ -139,20 +178,21 @@ def identify_with_gemini_flash(pil_img):
     b64_img = base64.b64encode(buf.getvalue()).decode("utf-8")
 
     prompt = (
-        "Analyze this image carefully. First check if the image contains any real vehicle/automobile "
-        "(car, sedan, SUV, crossover, hatchback, coupe, pickup truck, van, minibus, bus, or commercial truck). "
-        "If the image does NOT contain any motor vehicle (for example: person, animal, flower, food, landscape, phone, furniture, or text), "
-        "set is_car to false. "
-        "If it IS a vehicle, identify the exact make, model, and approximate year/generation "
-        "(including global brands, new 2016-2026 models, Chinese EVs/hybrids like BYD, AITO, Zeekr, Li Auto, Chery, Geely, "
+        "Analyze this image. Check if the image depicts any automobile or motor vehicle "
+        "(including real-world photos, official studio/catalog photos, or press renders of a car, sedan, SUV, crossover, hatchback, coupe, pickup, van, or bus). "
+        "Only if the image does NOT show a car or motor vehicle at all (for example: a flower, animal, person, food, landscape, phone, or text), set is_car to false. "
+        "If it shows a car/vehicle, identify its exact make, model, and approximate year/generation "
+        "(including global brands, new 2016-2026 models, Chinese EVs/hybrids like AITO, BYD, Zeekr, Li Auto, Chery, Geely, "
         "or regional models like Chevrolet Cobalt, Gentra, Onix, Tracker, Damas, Ravon). "
-        "Return ONLY valid JSON without markdown or extra text: "
+        "Respond ONLY with raw JSON (no markdown, no explanation): "
         '{"is_car": true, "model": "Make Model (Year)", "confidence": 96.5, '
         '"alternatives": [{"model": "Alternative 1", "confidence": 2.3}, {"model": "Alternative 2", "confidence": 1.1}]}'
     )
 
-    last_err = "Gemini Flash modeline jalǵanıp bolmadı"
-    for model_name in GEMINI_VISION_MODELS:
+    candidates = get_candidate_models()
+    last_err = "Gemini Flash modeli tabılmadı"
+
+    for model_name in candidates:
         try:
             response = ai_client.chat.completions.create(
                 model=model_name,
@@ -169,12 +209,13 @@ def identify_with_gemini_flash(pil_img):
                     }
                 ],
                 temperature=0.1,
-                max_tokens=300,
+                max_tokens=1024,
             )
-            raw_text = response.choices[0].message.content.strip()
+            raw_text = (response.choices[0].message.content or "").strip()
             match = re.search(r"\{.*\}", raw_text, re.DOTALL)
             data = json.loads(match.group(0) if match else raw_text)
-            print(f"✅ Gemini Flash isledi: {model_name}")
+            WORKING_MODEL = model_name
+            print(f"✅ Islegen model: {model_name}")
             return data, None
         except Exception as e:
             last_err = f"{model_name} -> {e}"
@@ -210,11 +251,9 @@ def process_image_bytes(message, image_bytes):
         image = Image.open(io.BytesIO(image_bytes))
         image = ImageOps.exif_transpose(image).convert("RGB")
 
-        # 1-basqısh: Datasetta bar-joqlıǵın jergilikli model menen tekseriw
         local_results = classify_local(image)
         top1_name, top1_pct = local_results[0]
 
-        # 2-basqısh: Datasetta anıq tabılmasa (< 92%), barlıq fotolardı Gemini Flash arqalı tabıw
         if top1_pct < ONLINE_THRESHOLD:
             bot.edit_message_text(
                 chat_id=message.chat.id,
@@ -265,7 +304,6 @@ def process_image_bytes(message, image_bytes):
             )
             return
 
-        # Datasetta 92% ten joqarı sáykeslik tabılsa, jergilikli model nátiyjesin shıǵarıw
         reply_text = (
             f"🚗 **Avtomobil modeli:** {top1_name}\n"
             f"📊 **Oqsawlıq procenti:** {top1_pct:.2f}%\n\n"
